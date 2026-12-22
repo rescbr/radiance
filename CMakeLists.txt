@@ -118,6 +118,11 @@ if(RAD_TSAN)
 endif()
 
 add_compile_options(-Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
+# A float that lands in an integer or a narrower float without a cast: where a 16-bit fragment is
+# declared as the type its builtin names (RAD_HIP_STRICT_BUILTINS), a direct element store would
+# convert the value to an integer and keep none of its bits. tests/ opts out: its un-suffixed float
+# literals narrow double to float by the tens of thousands.
+add_compile_options(-Wfloat-conversion)
 
 # Host-only compiler and linker hardening (never passed to HIP device translation units).
 include(CheckCCompilerFlag)

@@ -635,7 +635,7 @@ int ref_sample_logit_bias(const RadArgs* a, RadStream) {
         if (c < 0 || c >= n_vocab || !std::isfinite(b) || b <= 0.0f) continue;
         const int64_t idx = rowoff(lg, m, n_vocab) + (int64_t)c * ls;
         const double v = ldt(lg, idx);
-        if (std::isfinite(v)) stt(lg, idx, v + (double)b);
+        if (std::isfinite(v)) stt(lg, idx, (float)(v + (double)b));
     }
     return RAD_OK;
 }

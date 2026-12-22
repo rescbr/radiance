@@ -200,7 +200,7 @@ static void quantize_row_q8_0_ref(const float * GGML_RESTRICT x, block_q8_0 * GG
         for (int j = 0; j < QK8_0; ++j) {
             const float x0 = x[i*QK8_0 + j]*id;
 
-            y[i].qs[j] = roundf(x0);
+            y[i].qs[j] = (int8_t)roundf(x0);
         }
     }
 }

@@ -853,7 +853,7 @@ struct NemoChonkMoe {
                 }
             } else {
                 Geom gn = g;
-                gn.eps = s.eps;
+                gn.eps = (float)s.eps;
                 ln_act = w.ln;
                 if (ln_bf16) {
                     gn.w_bf16 = true;
