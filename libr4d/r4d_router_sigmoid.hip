@@ -1091,7 +1091,11 @@ __global__ void __launch_bounds__(NW * 32) router_sigmoid_scatter_kernel(
  *      gfx12 wave32 BF16 WMMA, reducing split-K partials in <= 32 KiB LDS before arrival. */
 constexpr long long kRsgMaxM = 64;
 
+#if defined(RAD_HIP_STRICT_BUILTINS)   // r4d_dt16.h
+typedef short   rsg_v8bf __attribute__((ext_vector_type(8)));
+#else
 typedef __bf16 rsg_v8bf __attribute__((ext_vector_type(8)));
+#endif
 typedef float  rsg_v8f  __attribute__((ext_vector_type(8)));
 typedef __attribute__((address_space(1))) const r4d_u32x4* rsg_gu4;
 
