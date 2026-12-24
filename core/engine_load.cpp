@@ -2452,21 +2452,76 @@ int Engine::load_towers(std::string* why) {
             if (rc != RAD_OK) return undo(rc, fmt("'%s': %s", w.name.c_str(), rad_strerror(rc)));
         }
     }
-    std::vector<int> devices;
-    for (auto& r : ranks_) devices.push_back(r->device);
-    RelayoutPool pool(staged);
-    const unsigned hw = std::thread::hardware_concurrency();
-    const int workers = (int)std::max(2u, std::min(16u, hw > 2 ? hw - 2 : 2u));
-    pool.start(workers, 4ll << 30);
-    int64_t read_bytes = 0;
-    const int sw_st = sweep_container(file_.get(), runs, devices, &pool, &read_bytes);
-    const int pool_st = pool.finish();
-    if (sw_st != RAD_OK || pool_st != RAD_OK) {
-        const int rc = sw_st != RAD_OK ? sw_st : pool_st;
-        return undo(rc, fmt("%s of %s read: %s", humanb(read_bytes).c_str(), humanb(total).c_str(),
-                            rad_strerror(rc)));
+    /* The sweep reads through pinned staging windows and copies from them into place, so every
+     * byte crosses memory twice and half a GiB of windows is pinned first. A run that lands in
+     * host memory, is one dense stretch, and is block-aligned at both ends goes straight from the
+     * drive into the buffer instead; the loader's own file tier reads that way (FileTier::read).
+     * What does not qualify keeps the sweep. */
+    std::vector<LoadRun> direct, windowed;
+    const int64_t B = DirectFile::alignment();
+    int64_t direct_bytes = 0;
+    for (const LoadRun& q : runs) {
+        const int64_t bytes = (q.ny - 1) * q.sp + q.wb;
+        const bool ok = q.stage < 0 && q.dev == 0 && q.sp == q.wb && bytes == q.ny * q.wb &&
+                        q.foff % B == 0 && bytes % B == 0 &&
+                        (uintptr_t)q.dst % (uintptr_t)B == 0;
+        if (ok) direct_bytes += bytes;
+        (ok ? direct : windowed).push_back(q);
     }
-    /* The bytes are in place: every rank's tower weights resolve to the buffer from now on. */
+    int64_t read_bytes = 0;
+    if (!direct.empty()) {
+        std::sort(direct.begin(), direct.end(),
+                  [](const LoadRun& a, const LoadRun& b) { return a.foff < b.foff; });
+        const int nthreads = (int)std::max(1, std::min<int>(4, (int)(std::thread::hardware_concurrency() / 4)));
+        /* Contiguous stretches of file per thread, equal in bytes: each reads its range in order. */
+        std::vector<int> cut((size_t)nthreads + 1, (int)direct.size());
+        {
+            int64_t sofar = 0, t = 0;
+            cut[0] = 0;
+            for (size_t i = 0; i < direct.size(); ++i) {
+                sofar += (direct[i].ny - 1) * direct[i].sp + direct[i].wb;
+                while (t + 1 < nthreads && sofar >= direct_bytes * (t + 1) / nthreads) cut[++t] = (int)i + 1;
+            }
+        }
+        std::vector<int> rc((size_t)nthreads, RAD_OK);
+        std::vector<std::thread> th;
+        for (int t = 0; t < nthreads; ++t) {
+            if (cut[(size_t)t + 1] <= cut[(size_t)t]) continue;
+            th.emplace_back([&, t] {
+                DirectFile f;
+                int r = f.open(cfg_.model.c_str(), RAD_DIO_READ);
+                for (int i = cut[(size_t)t]; r == RAD_OK && i < cut[(size_t)t + 1]; ++i) {
+                    const LoadRun& q = direct[(size_t)i];
+                    r = f.read_at(q.dst, q.foff, (q.ny - 1) * q.sp + q.wb);
+                }
+                rc[(size_t)t] = r;
+            });
+        }
+        for (std::thread& x : th) x.join();
+        for (int r : rc)
+            if (r != RAD_OK) return undo(r, fmt("%s of %s read straight from the container: %s",
+                                                humanb(direct_bytes).c_str(), humanb(total).c_str(),
+                                                rad_strerror(r)));
+        read_bytes += direct_bytes;
+    }
+    if (!windowed.empty() || !staged.empty()) {
+        std::vector<int> devices;
+        for (auto& r : ranks_) devices.push_back(r->device);
+        RelayoutPool pool(staged);
+        const unsigned hw = std::thread::hardware_concurrency();
+        const int workers = (int)std::max(2u, std::min(16u, hw > 2 ? hw - 2 : 2u));
+        pool.start(workers, 4ll << 30);
+        int64_t windowed_bytes = 0;
+        const int sw_st = sweep_container(file_.get(), windowed, devices, &pool, &windowed_bytes);
+        const int pool_st = pool.finish();
+        read_bytes += windowed_bytes;
+        if (sw_st != RAD_OK || pool_st != RAD_OK) {
+            const int rc = sw_st != RAD_OK ? sw_st : pool_st;
+            return undo(rc, fmt("%s of %s read: %s", humanb(read_bytes).c_str(),
+                                humanb(total).c_str(), rad_strerror(rc)));
+        }
+    }
+    /* The bytes are in place: every rank's tower weights resolve to the buffer from now.. */
     const void* dev = rad_dev_device_ptr(tower_buf_.p);
     if (!dev) dev = tower_buf_.p;
     for (size_t ri = 0; ri < ranks_.size(); ++ri) {
@@ -2482,8 +2537,10 @@ int Engine::load_towers(std::string* why) {
     }
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     RAD_INFO("--vision-tower-placement disk: read the encoder towers, %s of planes in %.2f s "
-             "(%.1f GB/s), %s pinned for the encode", humanb(read_bytes).c_str(), s,
-             s > 0 ? (double)read_bytes / 1e9 / s : 0.0, humanb(tower_buf_.bytes).c_str());
+             "(%.1f GB/s; %s straight from the container, the rest through staging windows), %s "
+             "pinned for the encode", humanb(read_bytes).c_str(), s,
+             s > 0 ? (double)read_bytes / 1e9 / s : 0.0, humanb(direct_bytes).c_str(),
+             humanb(tower_buf_.bytes).c_str());
     return RAD_OK;
 }
 
