@@ -3196,12 +3196,15 @@ int Engine::plan() {
         if (r->index == 0) {
             decide("--placement", strategy_name(r->plan.strategy),
                    r->plan.strategy_why.empty() ? std::string("as asked") : r->plan.strategy_why);
+            /* A disk tower is in the container until an encode reads it: counted there, not as
+             * host pool, though the plan files it under HostPinned for the site it is read at. */
             const int64_t host = r->plan.totals.bytes[(int)Tier::HostPinned] +
-                                 r->plan.totals.bytes[(int)Tier::HostPageable];
+                                 r->plan.totals.bytes[(int)Tier::HostPageable] -
+                                 r->plan.tower_disk_bytes;
             decide("weights by tier",
                    fmt("VRAM %s, host pool %s, container on disk %s, mapped %s (rank 0)",
                        humanb(r->plan.totals.bytes[(int)Tier::VRAM]).c_str(), humanb(host).c_str(),
-                       humanb(r->plan.totals.bytes[(int)Tier::SSD]).c_str(),
+                       humanb(r->plan.totals.bytes[(int)Tier::SSD] + r->plan.tower_disk_bytes).c_str(),
                        humanb(r->plan.totals.bytes[(int)Tier::Mapped]).c_str()),
                    r->plan.forced_host_used > 0
                        ? fmt("the host pool holds the %s the placement flags put there (the token "
