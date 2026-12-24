@@ -1863,6 +1863,7 @@ int Engine::step_loop() {
              flex_pending_.load(std::memory_order_acquire) ||
              quiet_pending_.load(std::memory_order_acquire) ||
              tp_gate_contended(tp_cards) ||
+             tower_hold_expired() ||
              (broker_ && !ranks_.empty() && ranks_[0]->kv.flex()))) {
             if (gpu_work_pending) {
                 const int drc = drain_streams();
@@ -1881,6 +1882,7 @@ int Engine::step_loop() {
             if (const int es = run_encodes(); es < 0) return fail_loop(es);
         }
         if (!ahead) {
+            tower_idle_tick();
             flex_service();
             quiet_service();
             flex_room_tick(rad_mono_ns());

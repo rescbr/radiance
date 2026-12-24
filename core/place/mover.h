@@ -850,6 +850,9 @@ public:
     int   reserve_layer_stage(int32_t klass);
     int   stage_layer_unit(int32_t unit, int64_t slab_slot, RadEvent after, RadEvent done);
     void  republish(int32_t unit);
+    /* --vision-tower-placement disk: where a disk tower unit's bytes are this moment (one pinned
+     * buffer every rank reads zero-copy), or nowhere. The unit has no slot of its own. */
+    void  set_tower_address(int32_t unit, const void* host, const void* dev);
 
     /* A snapshot by value: the counters are atomics read while the rank thread writes them. */
     MoverStats stats() const { return stats_.snapshot(); }

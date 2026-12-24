@@ -38,6 +38,12 @@ void* Engine::PinnedBytes::reserve(int64_t want) {
     return p;
 }
 
+void Engine::PinnedBytes::reset() {
+    if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
+    p = nullptr;
+    bytes = 0;
+}
+
 Engine::PinnedBytes::~PinnedBytes() {
     if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
 }
@@ -231,6 +237,44 @@ int Engine::run_encodes() {
         if (seg == first) break;
         parts.push_back({ &it, first, seg - first });
         if (one_seg && non_sep_segs > 0) break;
+    }
+
+    /* --vision-tower-placement disk: the encoder towers are in the container until a pass needs
+     * them. This runs on the step thread after it dropped the TP lock and drained the streams
+     * (Engine::step), so every rank is idle while the bytes are read and the addresses published.
+     * The buffer then stays for the hold (Engine::tower_hold_ms) in case the next turn carries
+     * the same picture, and the step loop releases it when nothing renews it. */
+    struct TowerGuard {
+        Engine& e;
+        bool armed;
+        /* The passes of this call have drained (finish_copies, or a release path): start the
+         * hold. Engine::tower_idle_tick releases the buffer when no later encode renews it. */
+        ~TowerGuard() { if (armed) e.tower_last_use_ = std::chrono::steady_clock::now(); }
+    } tower_guard{ *this, false };
+    if (!parts.empty() && cfg_.tower_resolved == TablePlacement::Disk) {
+        std::string why;
+        const int lrc = load_towers(&why);
+        if (lrc != RAD_OK) {
+            const std::string msg = fmt("--vision-tower-placement disk: the encoder towers could not "
+                                        "be read for the encode: %s", why.c_str());
+            RAD_ERR("%s", msg.c_str());
+            for (BatchBuilder::EncoderPart& ep : parts) {
+                mm::Item& it = *const_cast<mm::Item*>(ep.item);
+                if (it.cancelled.load(std::memory_order_acquire) || it.encoded) continue;
+                it.cancelled.store(true, std::memory_order_release);
+                it.pixels.clear();
+                it.pixels.shrink_to_fit();
+                it.embd.clear();
+                it.embd.shrink_to_fit();
+                it.aux_embd.clear();
+                it.align.clear();
+                it.bound.clear();
+                sched_.fail_media_item(&it, lrc == RAD_E_NOMEM ? RAD_E_NOMEM : RAD_E_INVAL,
+                                       msg.c_str());
+            }
+            return RAD_OK;
+        }
+        tower_guard.armed = true;
     }
 
     if (!parts.empty()) {

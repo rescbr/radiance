@@ -1241,10 +1241,13 @@ struct Config {
      * RAD_ACCESS_PER_REQUEST (the vision tower, and an audio encoder where present). Vram, the
      * default, keeps it on the card. Ram pins it in its own host memory, `tower_host_mib` per rank
      * on top of host_pool_mib like the embedding; the encoder reads it over the link once per
-     * image, and its VRAM goes to the KV cache. */
+     * image, and its VRAM goes to the KV cache. Disk keeps them in the container: an encode reads
+     * them into one pinned buffer every rank reads, and releases it afterwards (`tower_disk_mib`
+     * is what that read needs, reported and never allocated at startup). */
     TablePlacement tower_placement = TablePlacement::Vram;
     TablePlacement tower_resolved  = TablePlacement::Vram;
     int64_t        tower_host_mib  = 0;
+    int64_t        tower_disk_mib  = 0;
     /* The pinned host pool one rank allocates: --host-pool-mib and the tables placed beside it. */
     int64_t host_pool_total_mib() const { return host_pool_mib + embedding_host_mib + tower_host_mib; }
     /* The encoder tower is replicated across TP ranks and read-only, so rank 0 pins one shared

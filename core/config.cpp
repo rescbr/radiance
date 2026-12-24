@@ -843,14 +843,18 @@ const std::vector<ConfigOpt>& config_opts() {
                 parse_embedding_placement,
                 [](const Config& c) { return std::string(table_placement_name(c.embedding_placement)); }),
         opt_custom("--vision-tower-placement", "WHERE",
-                "vram (default) | ram: where the encoder towers live (the\n"
-                "                                    vision tower; the audio encoder too). ram pins them in host\n"
-                "                                    memory beside --host-pool-mib, read over the link once an\n"
-                "                                    image, and gives their VRAM to the KV cache",
+                "vram (default) | ram | disk: where the encoder towers live\n"
+                "                                    (the vision tower; the audio encoder too). ram pins them in\n"
+                "                                    host memory beside --host-pool-mib, read over the link once\n"
+                "                                    an image, and gives their VRAM to the KV cache. disk keeps\n"
+                "                                    them in the container and reads them into host memory for\n"
+                "                                    each encode, then releases it: no VRAM and no host memory\n"
+                "                                    between images, at the cost of the read on the first one",
                 [](const char*, const char* v, Config* c, ParseCtx*) {
                     TablePlacement p;
-                    if (!parse_table_placement(v, &p) || (p != TablePlacement::Ram && p != TablePlacement::Vram)) {
-                        RAD_ERR("--vision-tower-placement takes vram or ram, not '%s'", v); return false;
+                    if (!parse_table_placement(v, &p) ||
+                        (p != TablePlacement::Ram && p != TablePlacement::Vram && p != TablePlacement::Disk)) {
+                        RAD_ERR("--vision-tower-placement takes vram, ram or disk, not '%s'", v); return false;
                     }
                     c->tower_placement = p; return true;
                 },

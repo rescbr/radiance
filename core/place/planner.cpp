@@ -1109,7 +1109,8 @@ void Planner::finish(const Program& prog, Plan* p) {
             pl.reason = mu.reason;
             pl.bytes = weight_bytes(prog.weights[w]);
             p->totals.bytes[(int)mu.tier] += pl.bytes;
-            if (mu.host_forced) p->forced_host_used += pl.bytes;
+            if (mu.host_forced && !mu.tower_disk) p->forced_host_used += pl.bytes;
+            if (mu.tower_disk) p->tower_disk_bytes += pl.bytes;
         }
     }
     for (size_t w = 1; w < prog.weights.size(); ++w) {
@@ -1188,7 +1189,9 @@ int Planner::pin_embedding(const Program& prog, const Config& cfg, Plan* p) cons
  * the same test weight_footprint uses. It is tested by access class, not level, because a tower
  * has both model-level weights (a stem, a merger) and layer units (its blocks). */
 int Planner::pin_towers(const Program& prog, const Config& cfg, Plan* p) const {
-    if (cfg.tower_resolved != TablePlacement::Ram) return RAD_OK;
+    const bool disk = cfg.tower_resolved == TablePlacement::Disk;
+    if (cfg.tower_resolved != TablePlacement::Ram && !disk) return RAD_OK;
+    const char* flag = disk ? "--vision-tower-placement disk" : "--vision-tower-placement ram";
     auto tower = [](const MoveUnit& mu) {
         return mu.access == RAD_ACCESS_PER_REQUEST && mu.expert < 0 && mu.tier != Tier::Mapped &&
                !mu.host_forced;
@@ -1202,46 +1205,65 @@ int Planner::pin_towers(const Program& prog, const Config& cfg, Plan* p) const {
         return true;
     };
     int64_t need = 0, need_own = 0, n = 0, n_shared = 0;
+    std::string sharded;
     for (const MoveUnit& mu : p->units) {
         if (!tower(mu)) continue;
         ++n;
         need += mu.slot_bytes;
         const bool rep = cfg.tp > 1 && is_replicated(mu);
         if (rep) ++n_shared;
+        /* disk reads a unit into one buffer every rank shares, so it only serves a unit that is
+         * the same bytes on every rank; a sharded one keeps its place and is named below. */
+        if (disk && !rep && !is_replicated(mu) && sharded.empty())
+            sharded = mu.weights.empty() ? std::string() : prog.weights[mu.weights[0]].name;
         if (!rep || in_.rank == 0) need_own += mu.slot_bytes;
     }
     /* Engine::plan resolves Ram only where weight_footprint found a tower by the same test. */
     if (!n) {
-        RAD_ERR("placement: --vision-tower-placement ram found no weight read once per request");
-        p->notes.push_back("--vision-tower-placement ram: no encoder tower to place");
+        RAD_ERR("placement: %s found no weight read once per request", flag);
+        p->notes.push_back(fmt("%s: no encoder tower to place", flag));
         return RAD_E_STATE;
     }
-    if (need_own > p->host_budget) {
-        RAD_ERR("placement: --vision-tower-placement ram: the encoder towers need %s of the pinned "
-                "host pool and %s of it is left%s", humanb(need_own).c_str(),
+    if (!sharded.empty()) {
+        RAD_ERR("placement: %s: '%s' is an encoder tower weight sharded across the %d rank(s), "
+                "so no rank holds the bytes another reads; use ram or vram", flag, sharded.c_str(),
+                cfg.tp);
+        p->notes.push_back(fmt("%s: the encoder tower '%s' is sharded across ranks", flag,
+                               sharded.c_str()));
+        return RAD_E_UNSUPPORTED;
+    }
+    if (!disk && need_own > p->host_budget) {
+        RAD_ERR("placement: %s: the encoder towers need %s of the pinned "
+                "host pool and %s of it is left%s", flag, humanb(need_own).c_str(),
                 humanb(p->host_budget).c_str(),
                 p->file_stage_reserve ? " after the file tier's staging" : "");
-        p->notes.push_back(fmt("--vision-tower-placement ram: the encoder towers (%s) do not fit "
-                               "the host pool", humanb(need_own).c_str()));
+        p->notes.push_back(fmt("%s: the encoder towers (%s) do not fit "
+                               "the host pool", flag, humanb(need_own).c_str()));
         return RAD_E_NOMEM;
     }
     for (MoveUnit& mu : p->units) {
         if (!tower(mu)) continue;
         const bool rep = cfg.tp > 1 && is_replicated(mu);
-        if (!rep || in_.rank == 0) {
+        if (!disk && (!rep || in_.rank == 0)) {
             p->host_budget -= mu.slot_bytes;
             p->tower_host_bytes += mu.slot_bytes;
         }
         mu.shared_tower = rep;
+        mu.tower_disk = disk;
         mu.tier = Tier::HostPinned;
         mu.site = Site::DeviceZeroCopy;
         mu.movable = false;
         mu.host_forced = true;
-        mu.reason = rep && in_.rank > 0
-                        ? "--vision-tower-placement ram; shared from rank 0's pinned host pool"
-                        : "--vision-tower-placement ram; read over the link in place";
+        mu.reason = disk ? "--vision-tower-placement disk; read into host memory when an encode needs it"
+                         : rep && in_.rank > 0
+                             ? "--vision-tower-placement ram; shared from rank 0's pinned host pool"
+                             : "--vision-tower-placement ram; read over the link in place";
     }
-    if (n_shared == n && in_.rank > 0)
+    if (disk)
+        RAD_INFO("placement: the encoder towers, %lld units (%s), stay in the container and are "
+                 "read into host memory for each encode (%s)", (long long)n, humanb(need).c_str(),
+                 flag);
+    else if (n_shared == n && in_.rank > 0)
         RAD_INFO("placement: the encoder towers, %lld units (%s), shared from rank 0's pinned "
                  "host pool (--vision-tower-placement ram)", (long long)n, humanb(need).c_str());
     else
@@ -1519,7 +1541,8 @@ std::string Plan::report(const Program& prog) const {
              humanb(totals.bytes[(int)Tier::VRAM]).c_str());
     s += fmt("  host pinned   %12s  %12s\n",
              host_budget > 0 ? humanb(host_budget).c_str() : "none",
-             humanb(totals.bytes[(int)Tier::HostPinned] - forced_host_used).c_str());
+             humanb(totals.bytes[(int)Tier::HostPinned] - forced_host_used - tower_disk_bytes)
+                 .c_str());
     if (totals.bytes[(int)Tier::HostPageable])
         s += fmt("  host pageable %12s  %12s\n", "-",
                  humanb(totals.bytes[(int)Tier::HostPageable]).c_str());
@@ -1543,6 +1566,9 @@ std::string Plan::report(const Program& prog) const {
     if (tower_host_bytes)
         s += fmt("  encoder tower %12s  %12s   (--vision-tower-placement ram, pinned, read in place)\n",
                  "-", humanb(tower_host_bytes).c_str());
+    if (tower_disk_bytes)
+        s += fmt("  encoder tower %12s  %12s   (--vision-tower-placement disk, in the container; read "
+                 "into host memory for each encode)\n", "-", humanb(tower_disk_bytes).c_str());
     if (draft_host_bytes)
         s += fmt("  drafter       %12s  %12s   (--draft-expert-placement host, pinned, read in place)\n",
                  "-", humanb(draft_host_bytes).c_str());

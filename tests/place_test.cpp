@@ -4319,6 +4319,57 @@ TEST(tower_ram_pins_every_tower_unit_in_the_pool_and_costs_no_vram) {
     CHECK_EQ(plan2.tower_host_bytes, 0ll);
 }
 
+/* --vision-tower-placement disk: the tower units are preplaced and off the card like ram's, but
+ * no rank charges the host pool for them (they are read into a buffer for each encode), and the
+ * report says so instead of counting them as pinned. */
+TEST(tower_disk_keeps_every_tower_unit_off_the_card_and_out_of_the_pool) {
+    Fixture f;
+    build_dense_lookup(f, /*layers=*/2, /*per_layer=*/4 * MiB);
+    const size_t first_tower = f.prog.weights.size();
+    add_tower(f, /*first_layer=*/2, /*blocks=*/3, /*per_block=*/2 * MiB);
+    Config cfg = make_config("all_vram", 10);          /* exactly the text model */
+    cfg.host_pool_mib = 0;
+    cfg.tower_resolved = TablePlacement::Disk;
+    cfg.tower_disk_mib = 8;
+    Plan plan;
+    CHECK_OK(run_plan(f.prog, cfg, &plan));
+    int64_t off_card = 0;
+    for (rad_weight w = 1; (size_t)w < f.prog.weights.size(); ++w) {
+        if ((size_t)w < first_tower) {
+            CHECK(plan.weight[w].tier == Tier::VRAM);
+            continue;
+        }
+        CHECK(plan.weight[w].tier == Tier::HostPinned);
+        CHECK(plan.weight[w].site == Site::DeviceZeroCopy);
+        const MoveUnit& mu = plan.units[(size_t)plan.weight[w].unit];
+        CHECK(mu.tower_disk);
+        CHECK(!mu.movable);
+        CHECK(mu.preplaced());
+        off_card += plan.weight[w].bytes;
+    }
+    CHECK(off_card > 0);
+    CHECK_EQ(plan.tower_disk_bytes, off_card);
+    CHECK_EQ(plan.tower_host_bytes, 0ll);
+    CHECK_EQ(plan.forced_host_used, 0ll);
+    CHECK_EQ(plan.host_budget, 0ll);
+    const std::string r = plan.report(f.prog);
+    CHECK(r.find("--vision-tower-placement disk") != std::string::npos);
+    const size_t at = r.find("host pinned");
+    CHECK(at != std::string::npos);
+    if (at != std::string::npos) {
+        const std::string line = r.substr(at, r.find('\n', at) - at);
+        CHECK(line.find('-') == std::string::npos);           /* nothing pinned, nothing negative */
+    }
+
+    /* The text model's VRAM is the same as with the towers on disk and with them in RAM. */
+    Config ram = cfg;
+    ram.tower_resolved = TablePlacement::Ram;
+    ram.tower_host_mib = 8;
+    Plan plan3;
+    CHECK_OK(run_plan(f.prog, ram, &plan3));
+    CHECK_EQ(plan.totals.bytes[(int)Tier::VRAM], plan3.totals.bytes[(int)Tier::VRAM]);
+}
+
 /* A tower too large for its room is refused, and so is ram for a program with no tower (the
  * resolver only picks Ram when the footprint found one, so that is a wiring fault). */
 TEST(tower_ram_refuses_a_pool_too_small_and_a_program_with_no_tower) {
