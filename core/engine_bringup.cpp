@@ -684,6 +684,18 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
             return RAD_E_NOMEM;
         }
     }
+    if (tw == TablePlacement::Disk && !ranks_.empty() && tower_max > 0) {
+        /* The buffer a disk tower is read into exists only around Engine::run_encodes. A generator
+         * has no encoder pass: its text encoder, VAE and the rest of its per-request weights are
+         * read by its own conditioning and decode passes, which would find them unloaded. */
+        const Program& prog = ranks_[0]->program;
+        if (prog.is_generator() || prog.audio_gen.max_lanes > 0) {
+            RAD_ERR("--vision-tower-placement disk: this model is a generator, and its per-request "
+                    "weights (a text encoder, a VAE) are read by its own passes, which do not load "
+                    "a disk tower. Use ram or vram.");
+            return RAD_E_UNSUPPORTED;
+        }
+    }
     cfg_.tower_resolved = tw;
     cfg_.tower_host_mib = tw == TablePlacement::Ram ? align_up(tower_max, MiB) / MiB : 0;
     cfg_.tower_disk_mib = tw == TablePlacement::Disk ? align_up(tower_max, MiB) / MiB : 0;
