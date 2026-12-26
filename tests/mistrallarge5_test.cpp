@@ -804,6 +804,65 @@ TEST(mistrallarge5_mtp_head_keeps_its_bf16_cache_beside_an_fp8_trunk) {
     }
 }
 
+/* mtp-kv-fp8 on overrides the container's mtp.dsa.fp8_kv_cache=0 beside an FP8 trunk: the head's
+ * core takes the trunk's FP8 row, joins kv_sdsa_core (one more layer, no mtp.kv_sdsa_core group)
+ * and is counted among the streamed layers. auto and off keep the separate BF16 group. */
+TEST(mistrallarge5_mtp_kv_fp8_on_shares_the_fp8_trunk_core) {
+    struct Case { const char* opt; bool merged; };
+    const Case cases[] = { { "on", true }, { "auto", false }, { "off", false }, { nullptr, false } };
+    for (const Case& tc : cases) {
+        Chonk f;
+        f.kv.set("dsa.fp8_kv_cache", "1");
+        f.kv.set("mtp.dsa.fp8_kv_cache", "0");
+        RadParam opt{};
+        if (tc.opt) {
+            opt.key = "mtp-kv-fp8";
+            opt.kind = RAD_P_STR;
+            opt.sval = tc.opt;
+            f.kv.m.options = &opt;
+            f.kv.m.n_options = 1;
+        }
+        mistrallarge5::Shape s9;
+        REQUIRE_EQ(mistrallarge5::read_shape(f.meta(), s9), RAD_OK);
+
+        for (const bool ring : { false, true }) {
+            RadBuilder b;
+            native_encs(b);
+            RadBuildCtx ctx = build_ctx(0, 1);
+            ctx.max_spec = 3;
+            ctx.kv_dtype = RAD_F8E4M3;
+            if (ring) {
+                ctx.kv_resident_blocks = 4096;
+                ctx.kv_host_tokens = 8192;
+            }
+            REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+            const int n = s9.n_sdsa + (tc.merged ? 1 : 0);
+            CHECK_EQ(count_ops(b, "kv_store_fp8ds"), n);
+            CHECK_EQ(count_ops(b, "kv_store"), tc.merged ? 0 : 1);
+            int core = 0, core_u8 = 0, index = 0, trunk_core = 0, layers = 0;
+            for (size_t i = 0; i < b.kv_groups.size(); ++i) {
+                const RecKV& k = b.kv_groups[i];
+                if (k.name.find("kv_sdsa_core") == std::string::npos) continue;
+                ++core;
+                core_u8 += k.d.dtype == RAD_U8;
+                if (k.d.dtype == RAD_U8) trunk_core = (int)i + 1;
+            }
+            for (const RecKV& k : b.kv_groups)
+                index += k.name.find("kv_sdsa_index") != std::string::npos;
+            for (const auto& bind : b.binds) layers += bind.second == trunk_core;
+            CHECK_EQ(core, tc.merged ? 1 : 2);
+            CHECK_EQ(core_u8, 1);
+            CHECK_EQ(index, 1);
+            CHECK_EQ(layers, n);
+            CHECK_EQ(mistrallarge5::models[0]->g.kv_stream_layers, ring ? n : 0);
+            if (ring) continue;
+            auto trunk = kit(b, { 1, 1 }, { 8 });
+            auto v = run_passes(b, mistrallarge5::step, { trunk.get() }, 0, 1);
+            CHECK_PASSES(b, v);
+        }
+    }
+}
+
 /* The head's part of the graph is the same at a sizing declare's smaller max_tok: the ops it
  * adds, by kind and parameter (ranges aside), at 4096 and at 256 rows. */
 TEST(mistrallarge5_mtp_head_is_the_same_at_sizing_declares) {

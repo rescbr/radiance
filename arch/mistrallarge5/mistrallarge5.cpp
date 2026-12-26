@@ -1099,7 +1099,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.sdsa_cfg.idx_heads = s.idx_heads;
     m.mtp_sdsa_cfg = m.sdsa_cfg;
     m.mtp_sdsa_cfg.idx_heads = rad_meta_geti(meta, "mtp.dsa.n_heads", s.idx_heads);
-    if (s.mtp_kv_bf16) m.mtp_sdsa_cfg.fp8_kv = false;
+    /* mtp-kv-fp8 decides whether the head follows the trunk's FP8 core. The container says the head
+     * was served with BF16 (mtp.dsa.fp8_kv_cache 0) and auto keeps that; on overrides it, because
+     * the trunk's coupled traversal verifies every draft against its own FP8 cache, so a draft's
+     * FP8 KV cannot change an output and the head may as well share kv_sdsa_core (one row format
+     * per group) instead of spending a second, unstreamed BF16 one. With a BF16 trunk on changes
+     * nothing: the head already inherits BF16. */
+    const char* mtp_kv_opt =
+        rad_param_gets(meta->options, meta->n_options, "mtp-kv-fp8", "auto");
+    if (!std::strcmp(mtp_kv_opt, "off"))
+        m.mtp_sdsa_cfg.fp8_kv = false;
+    else if (s.mtp_kv_bf16 && std::strcmp(mtp_kv_opt, "on") != 0)
+        m.mtp_sdsa_cfg.fp8_kv = false;
     /* The streamed core group's free-ring ceiling (Geom::kv_stream_layers, core/kvstream/plan.h's
      * kv_resolve_declare): the layers bound to the core the engine will choose. A bf16 core is
      * wider than the 528-byte FP8 core, so MTP joins the trunk count only when it shares it; when
@@ -1552,6 +1563,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 RAD_ARCH_PROBE(mistrallarge5)
 static const char* const kMtpDraftHeadQ2[] = { "auto", "on", "off" };
 static const char* const kExpertSplit[] = { "experts", "width" };
+static const char* const kMtpKvFp8[] = { "auto", "on", "off" };
 static const RadOptionSpec kOptions[] = {
     { "mtp-draft-head-q2", RAD_OPT_ENUM, "on", kMtpDraftHeadQ2, 3,
       "2-bit MTP draft head: on uses it when present, auto skips it when unreranked "
@@ -1564,10 +1576,15 @@ static const RadOptionSpec kOptions[] = {
     { "expert-split", RAD_OPT_ENUM, "experts", kExpertSplit, 2,
       "TP expert sharding: experts keeps whole experts per rank (default, best prefill), "
       "width slices every expert across ranks (faster Flash decode)" },
+    { "mtp-kv-fp8", RAD_OPT_ENUM, "auto", kMtpKvFp8, 3,
+      "FP8 KV cache for the MTP draft head when the trunk uses --kv-cache-dtype fp8: auto follows "
+      "the container (a BF16 head in its own core KV group when mtp.dsa.fp8_kv_cache is 0), on "
+      "forces FP8 (the head shares kv_sdsa_core; the trunk verifies every draft, so outputs are "
+      "unchanged; same as auto with a BF16 trunk), off forces BF16" },
 };
-extern "C" int rad_plugin_option_count(void) { return 4; }
+extern "C" int rad_plugin_option_count(void) { return 5; }
 extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
-    return i >= 0 && i < 4 ? &kOptions[i] : nullptr;
+    return i >= 0 && i < 5 ? &kOptions[i] : nullptr;
 }
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()
