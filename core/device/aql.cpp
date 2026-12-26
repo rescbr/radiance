@@ -251,6 +251,7 @@ struct Dev {
     uint32_t    kfd_id = 0;             /* the driver's gpu_id: its sysfs and ioctls name it so */
     int         process_vram_fd = -1;   /* passive KFD counter, held for the backend's lifetime */
     uint32_t    n_cu = 0;               /* compute unit count (HSA_AMD_AGENT_INFO_COMPUTE_UNIT_COUNT) */
+    int         cp_queues = 0;          /* hardware compute HQDs (KFD topology `num_cp_queues`) */
     bool        host_kargs = false;     /* no large BAR: the argument ring lives in host memory */
     /* The card's host data path flush register (HSA_AMD_AGENT_INFO_HDP_FLUSH), where the host
      * writes arguments into VRAM; see host_writes_out. */
@@ -353,6 +354,24 @@ int vram_host_writable(uint32_t gpu_id) {
         std::fclose(f);
     }
     return banks == 0 ? -1 : priv ? 0 : 1;
+}
+
+/* Hardware compute queue slots (HQDs) on card `gpu_id` from KFD topology (`num_cp_queues`), or 0
+ * when unreadable. Opening more compute queues than this forces MES to time-slice them. */
+int topo_cp_queues(uint32_t gpu_id) {
+    const int n = gpu_id ? topo_node(gpu_id) : -1;
+    if (n < 0) return 0;
+    char path[96];
+    std::snprintf(path, sizeof path, "/sys/class/kfd/kfd/topology/nodes/%d/properties", n);
+    FILE* f = std::fopen(path, "r");
+    if (!f) return 0;
+    char key[128];
+    unsigned long long v = 0;
+    int queues = 0;
+    while (std::fscanf(f, "%127s %llu", key, &v) == 2)
+        if (!std::strcmp(key, "num_cp_queues")) { queues = (int)v; break; }
+    std::fclose(f);
+    return queues > 0 ? queues : 0;
 }
 
 hsa_status_t collect_gpu(hsa_agent_t a, void* data) {
@@ -466,6 +485,7 @@ bool init_devices() {
             return false;
         }
         Dev& dev = g.dev[(size_t)i];
+        dev.cp_queues = dev.kfd_id ? topo_cp_queues(dev.kfd_id) : 0;
         if (host_pid && dev.kfd_id) {
             char path[128];
             std::snprintf(path, sizeof path, "/sys/class/kfd/kfd/proc/%ld/vram_%u",
@@ -717,6 +737,11 @@ struct Stream {
     uint64_t        epoch = 0;                /* host epoch at the last system acquire */
     hsa_signal_t    ride{};                   /* rad_ride: the next dispatch's completion signal */
     uint8_t         link_hold = 0;            /* rad_link_hold: 0=none, 1=owns card gate, 2=shared/secondary */
+    /* Creation parity on the card (0 or 1): MES assigns consecutive compute queues across CP pipes
+     * in order, and hsa_amd_queue_set_priority does not migrate an existing queue between pipes.
+     * Matching high_priority != 0 (lane 1) to parity 1 and normal streams (lane 0) to parity 0
+     * keeps dual-lane queues on separate CP pipes instead of colliding on one pipe. */
+    uint8_t         pipe_hint = 0;
     bool            agent_only = false;       /* rad_xp_stream_create: never a system-scope acquire */
     bool            high = false;             /* created or last reused at high priority */
     bool            profiler = false;         /* HSA CP profiling enabled on `q` */
@@ -798,6 +823,7 @@ uint32_t                  g_queue_gen[kMaxQueues];
  * the second lane being nearly idle in decode there. */
 std::mutex                g_spare_mu;
 std::vector<Stream*>      g_spare[kMaxDevices];
+std::atomic<uint32_t>     g_queue_seq[kMaxDevices];
 
 /* The queue an id names, or null once it is destroyed. The slot's id is stored before its queue
  * (release), so a queue read here that belongs to a later generation is seen with that
@@ -2216,9 +2242,17 @@ int a_stream_create(RadStream* out, int high_priority) {
     if (ord < kMaxDevices) {
         Stream* r = nullptr;
         {
+            const uint8_t want_pipe = high_priority ? 1u : 0u;
             std::lock_guard<std::mutex> lk(g_spare_mu);
             auto& v = g_spare[ord];
-            if (!v.empty()) { r = v.front(); v.erase(v.begin()); }
+            if (!v.empty()) {
+                size_t pick = 0;
+                for (size_t i = 0; i < v.size(); ++i) {
+                    if (v[i]->pipe_hint == want_pipe) { pick = i; break; }
+                }
+                r = v[pick];
+                v.erase(v.begin() + (long)pick);
+            }
         }
         if (r) {
             while (r->drain_refs.load(std::memory_order_acquire) > 0)
@@ -2317,6 +2351,8 @@ int a_stream_create(RadStream* out, int high_priority) {
         device_set_error("rad_stream_create: hsa_queue_create failed on device %d", ord);
         return RAD_E_DEVICE;
     }
+    if (ord < kMaxDevices)
+        s->pipe_hint = (uint8_t)(g_queue_seq[ord].fetch_add(1, std::memory_order_relaxed) & 1u);
     s->mask = s->q->size - 1;
     /* The queue may arrive with packets in it: a tool that intercepts queue creation can submit
      * its own first (rocprofv3 counter collection and thread trace put a PM4 packet at index 0).
@@ -2437,6 +2473,11 @@ void a_stream_counts(int ord, int* open, int* idle) {
     if (idle) *idle = k;
 }
 
+int a_cp_queues(int ord) {
+    if (ord < 0 || ord >= (int)G().dev.size()) return 0;
+    return G().dev[(size_t)ord].cp_queues;
+}
+
 /* Card `ord`'s kept queues destroyed until `keep` are left, the number destroyed. A queue takes
  * about 41 MiB of the card (its context save area, mostly), and the kept ones are what a model
  * that needs nearly all of a card is short of.
@@ -2467,11 +2508,17 @@ int a_stream_trim(int ord, int keep) {
         }
         left = g_spare[ord].size();
         auto& v = g_spare[ord];
+        size_t parity_cnt[2] = { 0, 0 };
+        for (const Stream* s : v) ++parity_cnt[s->pipe_hint & 1u];
+        const bool keep_both_pipes = keep >= 2 && parity_cnt[0] > 0 && parity_cnt[1] > 0;
         for (size_t i = v.size(); i > 0 && left > (size_t)std::max(keep, 0); --i) {
             Stream* cand = v[i - 1];
             if (cand->drain_refs.load(std::memory_order_acquire) > 0) continue;
+            const uint8_t p = cand->pipe_hint & 1u;
+            if (keep_both_pipes && parity_cnt[p] <= 1) continue;
             go.push_back(cand);
             v.erase(v.begin() + (long)(i - 1));
+            --parity_cnt[p];
             --left;
         }
     }
@@ -6185,6 +6232,7 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.props = a_props;
         g_aql.vmem_trim = a_vmem_trim;
         g_aql.stream_counts = a_stream_counts;
+        g_aql.cp_queues = a_cp_queues;
         g_aql.stream_trim = a_stream_trim;
         g_aql.trim_idle = a_trim_idle;
         g_aql.process_vram = a_process_vram;

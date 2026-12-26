@@ -479,6 +479,8 @@ struct DeviceBackend {
     bool    (*trim_idle)(int device);
     /* Like vram_used, but only this process's allocations. Null without a process counter. */
     int     (*process_vram)(int device, int64_t* out);
+    /* Hardware compute queue slots (HQDs) on card `device` (`num_cp_queues`), or 0 when unknown. */
+    int     (*cp_queues)(int device);
 };
 
 
@@ -832,6 +834,8 @@ int64_t dev_vmem_trim(int device);
 /* The hardware queues card `device` has open, and how many of them are kept for its next streams
  * (0 and 0 on a backend that keeps none). */
 void    dev_stream_counts(int device, int* open, int* idle);
+/* Hardware compute queue slots (HQDs) on card `device`, or 0 when the backend does not report it. */
+int     dev_cp_queues(int device);
 /* Card `device`'s kept queues destroyed until `keep` are left: the number destroyed, about 41 MiB
  * of the card each. Nothing is destroyed while any queue of the card holds a packet, and the
  * caller sees to it that nothing is launched on the card during the call: destroying a queue
