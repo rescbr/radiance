@@ -90,6 +90,30 @@ struct HeatParams {
      * MTP-d3, well above an occasional expert's credit of one or two. Eviction is free (the
      * container is ground truth), so the cost of an admission mistake is one future re-read. */
     float admit_heat = 8.0f;
+
+    /* ---- experimental, off by default (0): with these at 0 the engine is bit-identical to the
+     * one without them ------------------------------------------------------------------------------
+     *
+     * The most one histogram credits one expert, in activations, after the credit_cap scaling.
+     * Decode credits the count (observe), and a speculative verify batch stands for several rows:
+     * at two streams a single step's burst of 6-8 rows on one cold expert clears min_gain on its
+     * own, so the swap happens on one step's evidence and often reverses a few steps later. A cap
+     * of 1 or 2 makes such an expert earn its slot over consecutive steps instead. 0: no cap. */
+    float credit_step_max = 0.0f;
+
+    /* Steps a promoted unit stays before it may be demoted again. Heat takes a few steps to
+     * separate a unit routed once from one routed steadily, and a promotion is spent on the link
+     * the moment it publishes; without a floor the next step's ranking can send it straight back
+     * (a readmit, two transfers for nothing). Counted in step() calls from the set_tier() that
+     * published the promotion. Never a deadlock: while every resident is this young the ranking
+     * falls back to the plain coldest-first order, so a swap is refused only as long as an older
+     * victim exists. 0: no floor. */
+    int32_t min_dwell_steps = 0;
+
+    /* The shipped values, with a model's --heat-* keys applied (heat.cpp); a Config at its
+     * defaults gives back these. An out-of-range value is refused when the config is read, never
+     * here. */
+    static HeatParams from_config(const Config& cfg);
 };
 
 /* A promotion and its matching demotion. The mover issues two transfers, but they are decided
@@ -276,7 +300,8 @@ public:
     void abandon(const Swap& s);
 
     /* True when `unit` is a non-busy, non-pinned VRAM resident whose layer is above
-     * `layer_floor_frac` -- used by Mover's near-middle eviction tie-break. */
+     * `layer_floor_frac` and that is past min_dwell_steps -- used by Mover's near-middle eviction
+     * tie-break. */
     bool can_demote_unit(int32_t unit) const;
     float heat(int32_t unit) const { return heat_[(size_t)pos_[(size_t)unit]]; }
     /* Resident units in this unit's layer: the tie-break every residency decision needs (see
@@ -328,6 +353,25 @@ private:
     std::vector<int32_t> slot_lo_;
     std::vector<int32_t> n_ex_;
     void set_place(int32_t unit);
+
+    /* ---- min_dwell_steps (HeatParams) ------------------------------------------------------------
+     *
+     * `step_no_` counts step() calls, from 1; `promoted_at_[u]` is the count at the set_tier() that
+     * made u resident, 0 for a unit the plan placed (never promoted, so never too young). in_dwell
+     * is the guard; `relax` is the fallback (dwell_relaxed), decided once a step so every victim
+     * in a step is held to the same rule. */
+    uint64_t step_no_ = 0;
+    std::vector<uint64_t> promoted_at_;
+    bool in_dwell(int32_t unit, bool relax) const {
+        if (relax || params_.min_dwell_steps <= 0) return false;
+        const uint64_t at = promoted_at_[(size_t)unit];
+        return at != 0 && step_no_ - at < (uint64_t)params_.min_dwell_steps;
+    }
+    /* True when no resident could be a victim even without the dwell guard, or the guard is off:
+     * then the guard would only refuse everything, and is dropped for the step (a scan of the
+     * units, made only with min_dwell_steps set). */
+    bool dwell_relaxed() const;
+
     /* Unit bytes from the plan, so a miss is priced where it is detected. */
     std::vector<int64_t> bytes_;
     std::vector<Tier>    tier_;

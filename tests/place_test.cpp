@@ -792,6 +792,175 @@ TEST(copyless_copies_do_not_displace_expert_placement) {
     CHECK_EQ(funded, 1);
 }
 
+/* credit_step_max bounds what one histogram credits one expert. Legacy (0) credits the count, so
+ * one burst of ten on a cold expert promotes it in the next step; at 2 the same burst credits 2,
+ * under the guard, and only a second routed step clears it. */
+TEST(heat_credit_step_max_spreads_a_burst_over_steps) {
+    const int32_t ids[1] = {7};
+    const int32_t burst[1] = {10};
+
+    HeatFixture hf;
+    const int32_t seven = hf.unit_of_expert(7);
+
+    HeatEngine legacy;
+    CHECK_OK(legacy.init(hf.plan, HeatParams{}));
+    legacy.observe_ids(0, ids, burst, 1);
+    CHECK_EQ(legacy.heat(seven), 10.0f);
+    std::vector<Swap> sw;
+    CHECK_OK(legacy.step(&sw));
+    CHECK_EQ((int)sw.size(), 1);
+    if (!sw.empty()) CHECK_EQ(sw[0].promote, seven);
+
+    HeatParams hp;
+    hp.credit_step_max = 2.0f;
+    HeatEngine capped;
+    CHECK_OK(capped.init(hf.plan, hp));
+    capped.observe_ids(0, ids, burst, 1);
+    CHECK_EQ(capped.heat(seven), 2.0f);
+    CHECK_OK(capped.step(&sw));
+    CHECK(sw.empty());
+    /* The next step's burst adds 2 more (after the decay): past min_gain, promoted. */
+    capped.observe_ids(0, ids, burst, 1);
+    CHECK(std::fabs(capped.heat(seven) - (2.0f * hp.decay + 2.0f)) < 1e-4f);
+    CHECK_OK(capped.step(&sw));
+    CHECK_EQ((int)sw.size(), 1);
+    if (!sw.empty()) CHECK_EQ(sw[0].promote, seven);
+}
+
+namespace {
+
+/* Expert 7 is promoted on a burst, then routed no more while 0-3 are routed steadily and 6
+ * harder: 7 cools to the coldest resident while 6 grows past the guard, so the legacy engine
+ * swaps 7 out. Returns the 1-based step() call that first proposed demoting 7 (0: never) and
+ * leaves `seven` demoted or not in `h`. Every proposal lands, as the mover would publish it. */
+int promote_then_abandon(HeatEngine& h, const HeatFixture& hf) {
+    const int32_t seven = hf.unit_of_expert(7);
+    const int32_t ids[1] = {7};
+    const int32_t burst[1] = {10};
+    h.observe_ids(0, ids, burst, 1);
+    std::vector<Swap> sw;
+    h.step(&sw);
+    for (const Swap& s : sw) {
+        h.set_tier(s.promote, Tier::VRAM);
+        h.set_tier(s.demote, Tier::HostPinned);
+        h.set_busy(s.promote, false);
+        h.set_busy(s.demote, false);
+    }
+    if (h.tier(seven) != Tier::VRAM) return -1;
+
+    int first = 0;
+    for (int i = 1; i <= 120; ++i) {
+        const int32_t routed[5] = {0, 1, 2, 3, 6};
+        const int32_t counts[5] = {1, 1, 1, 1, 3};
+        h.observe_ids(0, routed, counts, 5);
+        h.step(&sw);
+        for (const Swap& s : sw) {
+            if (s.demote == seven && !first) first = i;
+            h.set_tier(s.promote, Tier::VRAM);
+            h.set_tier(s.demote, Tier::HostPinned);
+            h.set_busy(s.promote, false);
+            h.set_busy(s.demote, false);
+        }
+    }
+    return first;
+}
+
+}  /* namespace */
+
+/* min_dwell_steps holds a promoted unit in VRAM for that many steps while an older victim exists.
+ * The same routing on the legacy engine demotes 7 as soon as it is the coldest; with a long dwell
+ * it is never demoted (another resident goes instead, so the swaps continue), and with a dwell of
+ * 40 it goes, no earlier than 40 steps after its promotion. */
+TEST(heat_min_dwell_holds_a_fresh_promotion) {
+    HeatFixture hf;
+    const int32_t seven = hf.unit_of_expert(7);
+
+    HeatEngine legacy;
+    CHECK_OK(legacy.init(hf.plan, HeatParams{}));
+    const int legacy_first = promote_then_abandon(legacy, hf);
+    CHECK(legacy_first > 0);
+    CHECK(legacy.tier(seven) != Tier::VRAM);
+
+    HeatParams hp;
+    hp.min_dwell_steps = 1000000;
+    HeatEngine held;
+    CHECK_OK(held.init(hf.plan, hp));
+    CHECK_EQ(promote_then_abandon(held, hf), 0);
+    CHECK(held.tier(seven) == Tier::VRAM);
+    CHECK(!held.can_demote_unit(seven));
+    /* A resident the plan placed is old, and the guard does not touch it. */
+    int32_t old_resident = -1;
+    for (int e = 1; e < 4 && old_resident < 0; ++e) {
+        const int32_t u = hf.unit_of_expert(e);
+        if (held.tier(u) == Tier::VRAM) old_resident = u;
+    }
+    CHECK(old_resident >= 0);
+    if (old_resident >= 0) CHECK(held.can_demote_unit(old_resident));
+
+    hp.min_dwell_steps = 40;
+    HeatEngine short_dwell;
+    CHECK_OK(short_dwell.init(hf.plan, hp));
+    const int dwelt_first = promote_then_abandon(short_dwell, hf);
+    CHECK(dwelt_first >= 40);
+    CHECK(short_dwell.tier(seven) != Tier::VRAM);
+}
+
+/* The guard is a preference, not a lock: when every resident was promoted inside the dwell, the
+ * ranking falls back to the coldest-first order rather than refusing every swap. Four pooled
+ * experts are promoted at once, so all four residents are young; a fifth heating up still swaps
+ * one of them out. */
+TEST(heat_min_dwell_never_starves_the_ranking) {
+    HeatFixture hf;
+    HeatParams hp;
+    hp.min_gain = 0.5f;
+    hp.hysteresis = 1.0f;
+    hp.min_dwell_steps = 1000000;
+    HeatEngine h;
+    CHECK_OK(h.init(hf.plan, hp));
+
+    const int32_t cold[4] = {4, 5, 6, 7};
+    const int32_t big[4] = {20, 20, 20, 20};
+    h.observe_ids(0, cold, big, 4);
+    std::vector<Swap> sw;
+    CHECK_OK(h.step(&sw));
+    CHECK_EQ((int)sw.size(), 4);
+    int young = 0;
+    for (const Swap& s : sw) {
+        CHECK(h.tier(s.demote) == Tier::VRAM);
+        h.set_tier(s.promote, Tier::VRAM);
+        h.set_tier(s.demote, Tier::HostPinned);
+        h.set_busy(s.promote, false);
+        h.set_busy(s.demote, false);
+    }
+    for (int e = 4; e < 8; ++e) young += h.tier(hf.unit_of_expert(e)) == Tier::VRAM;
+    CHECK_EQ(young, 4);
+    /* All four are inside their dwell and nothing older is resident: the guard steps aside. */
+    CHECK(h.can_demote_unit(hf.unit_of_expert(4)));
+
+    /* Only 1 is routed now: the plan placed it resident, the first step demoted it, and it heats
+     * past the four, which only decay. */
+    bool swapped = false;
+    for (int i = 0; i < 12 && !swapped; ++i) {
+        const int32_t ids[1] = {1};
+        const int32_t counts[1] = {20};
+        h.observe_ids(0, ids, counts, 1);
+        h.step(&sw);
+        CHECK(sw.size() <= 1);
+        for (const Swap& s : sw) {
+            /* The victim is one of the young residents, not a refusal. */
+            CHECK(h.tier(s.demote) == Tier::VRAM);
+            CHECK(s.demote != hf.unit_of_expert(1));
+            CHECK_EQ(s.promote, hf.unit_of_expert(1));
+            swapped = true;
+            h.set_tier(s.promote, Tier::VRAM);
+            h.set_tier(s.demote, Tier::HostPinned);
+            h.set_busy(s.promote, false);
+            h.set_busy(s.demote, false);
+        }
+    }
+    CHECK(swapped);
+}
+
 TEST(heat_respects_the_move_budget) {
     HeatFixture hf;
     HeatEngine h;
@@ -879,6 +1048,88 @@ void land_or_abandon(HeatEngine& h, const std::vector<Swap>& got, Rnd& rnd) {
 }
 
 }  /* namespace */
+
+/* A Config with no --heat-* key set gives the shipped HeatParams, and both run the same routing to
+ * the same tiers (the two knobs at 0 are the legacy engine bit for bit); a key reaches its field. */
+TEST(heat_params_from_config_default_to_the_shipped_values) {
+    const HeatParams shipped;
+    const HeatParams from_config = HeatParams::from_config(Config{});
+    CHECK_EQ(from_config.decay, shipped.decay);
+    CHECK_EQ(from_config.hysteresis, shipped.hysteresis);
+    CHECK_EQ(from_config.min_gain, shipped.min_gain);
+    CHECK_EQ(from_config.layer_floor_frac, shipped.layer_floor_frac);
+    CHECK_EQ(from_config.credit_cap, shipped.credit_cap);
+    CHECK_EQ(from_config.admit_heat, shipped.admit_heat);
+    CHECK_EQ(from_config.credit_step_max, shipped.credit_step_max);
+    CHECK_EQ((int)from_config.min_dwell_steps, (int)shipped.min_dwell_steps);
+    CHECK_EQ(from_config.moves_per_step, shipped.moves_per_step);
+    CHECK_EQ(shipped.credit_step_max, 0.0f);
+    CHECK_EQ((int)shipped.min_dwell_steps, 0);
+
+    /* The knobs at 0 are the legacy engine bit for bit: same heats, same swaps, same tiers over
+     * a run with a burst, a dwell and an abandonment in it. */
+    HeatFixture hf;
+    HeatEngine a, b;
+    CHECK_OK(a.init(hf.plan, HeatParams{}));
+    CHECK_OK(b.init(hf.plan, from_config));
+    Rnd rnd{12345u};
+    for (int i = 0; i < 200; ++i) {
+        int32_t ids[8], counts[8];
+        int n = 0;
+        for (int e = 0; e < 8; ++e) {
+            const int32_t c = (int32_t)rnd(4);
+            if (e == (i % 8) && i % 16 == 0) counts[n] = 9;
+            else if (!c) continue;
+            else counts[n] = c;
+            ids[n++] = e;
+        }
+        a.observe_ids(0, ids, counts, n);
+        b.observe_ids(0, ids, counts, n);
+        std::vector<Swap> sa, sb;
+        a.step(&sa);
+        b.step(&sb);
+        CHECK(same_swaps(sa, sb));
+        const bool land = rnd(4) != 0;
+        for (size_t k = 0; k < sa.size(); ++k) {
+            CHECK_EQ(a.heat(sa[k].promote), b.heat(sb[k].promote));
+            /* One draw for both engines: whether a proposal lands must not differ between them. */
+            HeatEngine* pair[2] = {&a, &b};
+            const Swap* sw2[2] = {&sa[k], &sb[k]};
+            for (int e = 0; e < 2; ++e) {
+                HeatEngine* h = pair[e];
+                const Swap& w = *sw2[e];
+                if (land) {
+                    h->set_tier(w.promote, Tier::VRAM);
+                    h->set_tier(w.demote, Tier::HostPinned);
+                    h->set_busy(w.promote, false);
+                    h->set_busy(w.demote, false);
+                } else {
+                    h->abandon(w);
+                }
+            }
+        }
+    }
+    for (int32_t u = 0; u < (int32_t)hf.plan.units.size(); ++u)
+        CHECK_EQ((int)a.tier(u), (int)b.tier(u));
+    CHECK_EQ(a.stats().proposed, b.stats().proposed);
+
+    Config cfg;
+    cfg.heat_decay = 0.97f;
+    cfg.heat_hysteresis = 1.25f;
+    cfg.heat_min_gain = 4.0f;
+    cfg.heat_layer_floor = 0.25f;
+    cfg.heat_credit_step_max = 1.0f;
+    cfg.heat_min_dwell = 32;
+    cfg.heat_moves_per_step = 8;
+    const HeatParams tuned = HeatParams::from_config(cfg);
+    CHECK_EQ(tuned.decay, 0.97f);
+    CHECK_EQ(tuned.hysteresis, 1.25f);
+    CHECK_EQ(tuned.min_gain, 4.0f);
+    CHECK_EQ(tuned.layer_floor_frac, 0.25f);
+    CHECK_EQ(tuned.credit_step_max, 1.0f);
+    CHECK_EQ((int)tuned.min_dwell_steps, 32);
+    CHECK_EQ(tuned.moves_per_step, 8);
+}
 
 /* step() ranks every movable unit once and proposes from both ends; pick() states the policy one
  * pair per call. They must agree exactly: same pairs in the same order, same units left busy, same

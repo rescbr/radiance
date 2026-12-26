@@ -237,6 +237,62 @@ TEST(structured_values_are_spelled_for_their_flag) {
     CHECK(c.sample_temp > 0.69f && c.sample_temp < 0.71f);
 }
 
+/* The heat engine's and the mover's knobs are model keys: parsed into the engine's Config, the
+ * shipped values when absent, refused out of range or mistyped (the flag's own range). */
+TEST(heat_and_turnover_knobs_are_model_keys) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload("models:\n  q:\n    model: /m/q.rad\n"
+                  "    heat-decay: 0.97\n"
+                  "    heat-hysteresis: 1.25\n"
+                  "    heat-min-gain: 4\n"
+                  "    heat-layer-floor: 0.25\n"
+                  "    heat-credit-step-max: 1.5\n"
+                  "    heat-min-dwell: 32\n"
+                  "    heat-moves-per-step: 8\n"
+                  "    turnover-floor: 8\n", &fc), RAD_OK);
+    const Config& c = fc.models[0].cfg;
+    CHECK(c.heat_decay > 0.969f && c.heat_decay < 0.971f);
+    CHECK(c.heat_hysteresis > 1.249f && c.heat_hysteresis < 1.251f);
+    CHECK(c.heat_min_gain > 3.999f && c.heat_min_gain < 4.001f);
+    CHECK(c.heat_layer_floor > 0.249f && c.heat_layer_floor < 0.251f);
+    CHECK(c.heat_credit_step_max > 1.499f && c.heat_credit_step_max < 1.501f);
+    CHECK_EQ(c.heat_min_dwell, 32);
+    CHECK_EQ(c.heat_moves_per_step, 8);
+    CHECK_EQ(c.turnover_floor, 8);
+    CHECK_EQ(c.given.at("--heat-decay"), "models.q.heat-decay");
+    CHECK_EQ(c.given.at("--turnover-floor"), "models.q.turnover-floor");
+
+    /* Absent: the shipped values, and nothing to report. */
+    CHECK_EQ(yload("models:\n  q: {model: /m/q.rad}\n", &fc), RAD_OK);
+    const Config& c0 = fc.models[0].cfg;
+    CHECK(c0.heat_decay == 0.985f);              /* HeatParams' shipped values (place_test) */
+    CHECK(c0.heat_hysteresis == 1.5f);
+    CHECK(c0.heat_min_gain == 2.5f);
+    CHECK(c0.heat_layer_floor == 0.5f);
+    CHECK(c0.heat_credit_step_max == 0.0f);
+    CHECK_EQ(c0.heat_min_dwell, 0);
+    CHECK_EQ(c0.heat_moves_per_step, 64);
+    CHECK_EQ(c0.turnover_floor, 32);
+    CHECK(!c0.given.count("--heat-decay"));
+    CHECK(!c0.given.count("--turnover-floor"));
+
+    /* A defaults: entry reaches every model; a model's own key wins. */
+    CHECK_EQ(yload("defaults:\n  heat-min-dwell: 4\nmodels:\n"
+                   "  a: {model: /m/a.rad}\n  b: {model: /m/b.rad, heat-min-dwell: 9}\n", &fc), RAD_OK);
+    CHECK_EQ(fc.models[0].cfg.heat_min_dwell, 4);
+    CHECK_EQ(fc.models[1].cfg.heat_min_dwell, 9);
+
+    /* Out of range, mistyped, or at the wrong level: refused by name. */
+    for (const char* bad : { "heat-decay: 0", "heat-decay: 1.5", "heat-decay: fast",
+                             "heat-hysteresis: -1", "heat-min-gain: x", "heat-layer-floor: 1.5",
+                             "heat-credit-step-max: -1", "heat-credit-step-max: 1e9",
+                             "heat-min-dwell: -1", "heat-min-dwell: 2.5",
+                             "heat-moves-per-step: 0", "heat-moves-per-step: 65",
+                             "turnover-floor: -1", "turnover-floor: many" })
+        CHECK(refused(std::string("models:\n  q: {model: /m/q.rad, ") + bad + "}\n"));
+    CHECK(refused("server:\n  turnover-floor: 8\nmodels:\n  q: {model: /m/q.rad}\n"));
+}
+
 /* The diagnose mode is a model key like the KL mode's: the entry's Config is what main() tests to
  * run it offline, and a sequence spells the sweeps' lists. */
 TEST(the_diagnose_keys_are_model_keys) {
