@@ -118,6 +118,11 @@ if(RAD_TSAN)
 endif()
 
 add_compile_options(-Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
+# A float that lands in an integer or a narrower float without a cast: where a 16-bit fragment is
+# declared as the type its builtin names (RAD_HIP_STRICT_BUILTINS), a direct element store would
+# convert the value to an integer and keep none of its bits. tests/ opts out: its un-suffixed float
+# literals narrow double to float by the tens of thousands.
+add_compile_options(-Wfloat-conversion)
 
 # Host-only compiler and linker hardening (never passed to HIP device translation units).
 include(CheckCCompilerFlag)
@@ -318,6 +323,34 @@ if(RAD_HIP_FOUND)
   find_library(RAD_HIP_RUNTIME amdhip64 HINTS /opt/rocm/lib ENV ROCM_PATH)
   # The AQL backend writes packets into HSA queues itself (core/device/aql.cpp).
   find_library(RAD_HSA_RUNTIME hsa-runtime64 HINTS /opt/rocm/lib ENV ROCM_PATH)
+
+  # An AMDGPU builtin that takes a 16-bit vector names the element type it wants, and LLVM 23 and
+  # later convert no other element type to it (llvm/llvm-project#176033); ROCm's clang 22 accepted
+  # any. Ask the compiler rather than reading its version, since ROCm's own clang carries the fork's
+  # answer. Compiled for gfx1201 whatever this build targets, so that both builtins exist.
+  include(CheckSourceCompiles)
+  set(_rad_try_compile_target_type "${CMAKE_TRY_COMPILE_TARGET_TYPE}")
+  set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+  list(APPEND CMAKE_REQUIRED_FLAGS --offload-arch=gfx1201)
+  check_source_compiles(HIP [=[
+    typedef __bf16 v8bf __attribute__((ext_vector_type(8)));
+    typedef __fp16 v2h __attribute__((ext_vector_type(2)));
+    typedef float v8f __attribute__((ext_vector_type(8)));
+    v8f wmma(v8bf a, v8bf b, v8f c) {
+      return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
+    }
+    float dot(v2h a, v2h b) { return __builtin_amdgcn_fdot2(a, b, 0.f, false); }
+    int probe(void) { return 0; }
+  ]=] RAD_HIP_BUILTIN_VECTORS_CONVERT)
+  list(REMOVE_ITEM CMAKE_REQUIRED_FLAGS --offload-arch=gfx1201)
+  set(CMAKE_TRY_COMPILE_TARGET_TYPE "${_rad_try_compile_target_type}")
+  unset(_rad_try_compile_target_type)
+  if(NOT RAD_HIP_BUILTIN_VECTORS_CONVERT)
+    # libr4d/r4d_dt16.h declares each operand as the type its builtin names.
+    target_compile_definitions(rad_abi INTERFACE RAD_HIP_STRICT_BUILTINS=1)
+    message(STATUS "radiance: this HIP compiler converts no other vector element type to an AMDGPU "
+                   "builtin operand; 16-bit operands are declared as the builtins name them")
+  endif()
 endif()
 
 find_package(Threads REQUIRED)

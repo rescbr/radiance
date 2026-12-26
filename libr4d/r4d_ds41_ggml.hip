@@ -1726,7 +1726,11 @@ __device__ __forceinline__ void md_tail4(const uint8_t* wb, long long w_ld, int 
  * Tables in LDS: IQ1_S 2048 x 8 bf16 (32 KiB); IQ2_XXS 256 x 8 bf16, then 128 sign masks (by the
  * seven stored sign bits, the eighth their parity: the xor of the eight signs as four bf16 pairs). */
 constexpr int kMddTab1 = 2048 * 16, kMddTab2 = 256 * 16 + 128 * 16;
+#if defined(RAD_HIP_STRICT_BUILTINS)   // r4d_dt16.h
+typedef short   gg_bf16x2 __attribute__((ext_vector_type(2)));
+#else
 typedef __bf16 gg_bf16x2 __attribute__((ext_vector_type(2)));
+#endif
 
 __device__ __forceinline__ float mdd_dot2(uint32_t a, uint32_t b, float c) {
     return __builtin_amdgcn_fdot2_f32_bf16(__builtin_bit_cast(gg_bf16x2, a), __builtin_bit_cast(gg_bf16x2, b), c,
@@ -2668,7 +2672,11 @@ constexpr int kWmS = 128;            /* values a slab */
 constexpr int kWmXP = kWmS + 8;      /* bf16 a staged activation row: 272 bytes, rows 4 banks apart */
 constexpr int kWmBN = 256;           /* weight rows a block: 8 waves x 2 tiles of 16 */
 
+#if defined(RAD_HIP_STRICT_BUILTINS)   // r4d_dt16.h
+typedef short   gg_v8bf __attribute__((ext_vector_type(8)));
+#else
 typedef __bf16 gg_v8bf __attribute__((ext_vector_type(8)));
+#endif
 typedef float gg_v8f __attribute__((ext_vector_type(8)));
 
 __device__ __forceinline__ gg_v8f gg_wmma(r4d_u32x4 a, r4d_u32x4 b, gg_v8f c) {

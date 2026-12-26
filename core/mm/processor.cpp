@@ -3538,7 +3538,7 @@ static int cohere_from_meta(const RadModelMeta& m, AudioConfig* c, std::string* 
     c->min_freq     = 0.0;
     c->max_freq     = 8000.0;
     c->mel_floor    = std::ldexp(1.0, -24);       /* the extractor's LOG_ZERO_GUARD_VALUE */
-    const int64_t clip_s = rad_meta_getf(&m, "processor.feature_extractor.max_audio_clip_s", 35.0);
+    const int64_t clip_s = (int64_t)rad_meta_getf(&m, "processor.feature_extractor.max_audio_clip_s", 35.0);
     c->max_samples  = (int64_t)(clip_s * (double)c->rate);
     c->merge        = (int32_t)rad_meta_geti(&m, "processor.subsampling_factor",
                                              rad_meta_geti(&m, "encoder_config.subsampling_factor", 8));

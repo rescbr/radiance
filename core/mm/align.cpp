@@ -200,7 +200,7 @@ bool place_boundaries(const double* start_scores, const double* end_scores, int6
             bk.start = prev_start;
             bk.index.assign((size_t)n, 0);
             for (int64_t i = 0; i < n; ++i) bk.index[(size_t)i] = latest[(size_t)i] >= 0
-                ? best_at[(size_t)latest[(size_t)i]] : 0;
+                ? (int64_t)best_at[(size_t)latest[(size_t)i]] : 0;
         }
         back.push_back(std::move(bk));
         best.assign((size_t)n, -INFINITY);

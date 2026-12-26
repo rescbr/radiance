@@ -1,3 +1,7 @@
+# The root adds -Wfloat-conversion; the tests opt out, since their un-suffixed float literals
+# narrow double to float by the tens of thousands.
+add_compile_options(-Wno-float-conversion)
+
 # Tests are discovered from *_test.cpp; unit, server, scheduler, E2E, and specialized-link tests
 # are grouped into domain runner binaries (rad_suite_*) to avoid linking librad_core.a dozens of
 # times.
