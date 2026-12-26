@@ -1733,6 +1733,11 @@ int Engine::load_weights() {
 
     /* ============================================================== the walk */
     std::unordered_map<std::string, std::pair<const void*, const void*>> shared_towers;
+    /* The heat engine's guards, from the model's --heat-* keys (a Config at its defaults is the
+     * shipped HeatParams). A key not at its default is in the startup report with its YAML path. */
+    const HeatParams heat_params = HeatParams::from_config(cfg_);
+    /* --turnover-floor's default is the shadow slot count the mover was built around. */
+    static_assert(RAD_PLACE_SHADOW_SLOTS == 32, "Config::turnover_floor's default follows this");
     for (auto& r : ranks_) {
         LogRank lr(r->index);
         /* Bind before allocating for this rank (as in plan()). */
@@ -1746,6 +1751,7 @@ int Engine::load_weights() {
         /* The lent slots kept free for swaps follow the swaps asked for (mover.h): a rank that
          * holds nearly all its experts gets the idle ones back as residents. */
         mc.turnover_adaptive = true;
+        mc.turnover_floor = cfg_.turnover_floor;
         /* Copyless-resident experts: keep a host copy of every movable expert for life, so a
          * demotion is a copyless drop (no D2H). --copyless-residents. */
         mc.copyless_residents = cfg_.copyless_residents;
@@ -1762,7 +1768,7 @@ int Engine::load_weights() {
 
         /* The heat engine, bound to the same plan. On a static plan (all_vram, --deterministic) it
          * returns RAD_OK with `enabled() == false`. */
-        RAD_TRY(r->heat.init(r->plan, HeatParams{}));
+        RAD_TRY(r->heat.init(r->plan, heat_params));
 
         /* Every destination must lie inside the weights pool. A copy past its end targets memory
          * the process does not own, which on this driver does not fault: the copy never completes

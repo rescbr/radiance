@@ -14,9 +14,28 @@ constexpr int32_t kLanes = 16;
 constexpr int32_t kBlock = 64;
 }  /* namespace */
 
+/* ---- HeatParams::from_config -------------------------------------------------------------------- */
+
+/* The model's --heat-* keys (core/config.cpp refuses one out of range before it gets here). The
+ * budget is the only knob with a second half: the free slots a swap lands in are sized at build
+ * time (RAD_PLACE_MOVES_PER_STEP, planner.h), so the flag is capped there. */
+HeatParams HeatParams::from_config(const Config& cfg) {
+    HeatParams p;
+    p.decay           = cfg.heat_decay;
+    p.hysteresis      = cfg.heat_hysteresis;
+    p.min_gain        = cfg.heat_min_gain;
+    p.layer_floor_frac = cfg.heat_layer_floor;
+    p.credit_step_max = cfg.heat_credit_step_max;
+    p.min_dwell_steps = cfg.heat_min_dwell;
+    p.moves_per_step  = cfg.heat_moves_per_step;
+    return p;
+}
+
 int HeatEngine::init(const Plan& plan, const HeatParams& params) {
     params_ = params;
     stats_ = HeatCounters{};
+    /* Counts step() calls, from 1: a promotion recorded at 0 would read as never promoted. */
+    step_no_ = 1;
 
     const size_t n = plan.units.size();
     tier_.assign(n, Tier::VRAM);
@@ -28,6 +47,7 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
     layer_of_.assign(n, -1);
     bytes_.assign(n, 0);
     ever_.assign(n, 0u);
+    promoted_at_.assign(n, 0);
 
     /* The movable units' slab classes as dense indices (heat.h: `cls_`). File-tier units with a
      * class join them: the hot VRAM cache admits one into a slab slot at run
@@ -178,13 +198,18 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
         return RAD_OK;
     }
     enabled_ = true;
+    std::string knobs;
+    /* The two experimental knobs are named only when set, so the default line is unchanged. */
+    if (params_.credit_step_max > 0.0f)
+        knobs += fmt(" credit-step-max %.2f", (double)params_.credit_step_max);
+    if (params_.min_dwell_steps > 0) knobs += fmt(" min-dwell %d", (int)params_.min_dwell_steps);
     RAD_INFO("heat engine: %lld movable units, %d move%s a step, "
-             "decay %.3f hysteresis %.2f min-gain %.2f layer-floor %.2f credit cap %.0f admit-heat %.1f",
+             "decay %.3f hysteresis %.2f min-gain %.2f layer-floor %.2f credit cap %.0f admit-heat %.1f%s",
              (long long)movable, params_.moves_per_step,
              params_.moves_per_step == 1 ? "" : "s",
              (double)params_.decay, (double)params_.hysteresis, (double)params_.min_gain,
              (double)params_.layer_floor_frac, (double)params_.credit_cap,
-             (double)params_.admit_heat);
+             (double)params_.admit_heat, knobs.c_str());
     return RAD_OK;
 }
 
@@ -275,7 +300,11 @@ void HeatEngine::observe(int32_t layer, const int32_t* counts, int32_t n_expert,
         const int32_t c = counts[j];
         const size_t q = (size_t)(lo + j);
         const float was = h[j];
-        const float x = was + (float)c * w;
+        /* One expert's credit for this histogram, before the per-step cap (HeatParams::
+         * credit_step_max; a no-op at 0, so the default credit is the uncapped product). */
+        float add = (float)c * w;
+        if (params_.credit_step_max > 0.0f) add = std::min(add, params_.credit_step_max);
+        const float x = was + add;
         h[j] = x;
         routed += routed_as_[q] != 0;
         resident += routed_as_[q] == 2;
@@ -333,6 +362,7 @@ void HeatEngine::set_tier(int32_t unit, Tier t) {
     end_invalidate(unit);
 
     if (was != Tier::VRAM && t == Tier::VRAM) {
+        promoted_at_[(size_t)unit] = step_no_;
         ++stats_.promotions;
         if (ever_[(size_t)unit] & 2u) ++stats_.readmits;
         if (!(ever_[(size_t)unit] & 1u)) { ++stats_.distinct_promoted; ever_[(size_t)unit] |= 1u; }
@@ -419,7 +449,24 @@ bool HeatEngine::can_demote_unit(int32_t unit) const {
     const size_t i = (size_t)unit;
     if (tier_[i] != Tier::VRAM || busy_[i] || pinned_[i]) return false;
     if (!movable_[i] && !evictable_[i]) return false;
-    return layer_can_demote(cls_[i], layer_of_[i]);
+    if (!layer_can_demote(cls_[i], layer_of_[i])) return false;
+    /* The dwell guard (HeatParams::min_dwell_steps), dropped while nothing older could go. */
+    return !in_dwell(unit, in_dwell(unit, false) ? dwell_relaxed() : false);
+}
+
+/* Every resident that is a victim by every other rule (movable or hot-cache, not pinned, not in
+ * flight, its layer above the floor) is still inside its dwell: enforcing the guard now would
+ * refuse every swap until the oldest of them ages out, which at a small residency is most of a
+ * prompt. The guard is a preference for older victims, not a lock, so it steps aside. */
+bool HeatEngine::dwell_relaxed() const {
+    if (params_.min_dwell_steps <= 0) return false;
+    for (size_t i = 0; i < tier_.size(); ++i) {
+        if (tier_[i] != Tier::VRAM || busy_[i] || pinned_[i]) continue;
+        if (!movable_[i] && !evictable_[i]) continue;
+        if (!layer_can_demote(cls_[i], layer_of_[i])) continue;
+        if (!in_dwell((int32_t)i, false)) return false;
+    }
+    return true;
 }
 
 /* The one-pair pick, kept as the reference definition of the ranking: the hottest movable unit
@@ -432,6 +479,8 @@ bool HeatEngine::pick(Swap* out) const {
     std::vector<int32_t> hot((size_t)n_cls_, -1), cold((size_t)n_cls_, -1);
     std::vector<float>   hot_h((size_t)n_cls_, 0.0f), cold_h((size_t)n_cls_, 0.0f);
     std::vector<int32_t> hot_res((size_t)n_cls_, 0), cold_res((size_t)n_cls_, 0);
+    /* The dwell guard and its fallback, decided once for the whole ranking. */
+    const bool relax = dwell_relaxed();
 
     for (size_t i = 0; i < movable_.size(); ++i) {
         if (busy_[i] || (!movable_[i] && !evictable_[i])) continue;
@@ -443,6 +492,7 @@ bool HeatEngine::pick(Swap* out) const {
             /* A pinned resident never leaves the card, whatever its heat. */
             if (pinned_[i]) continue;
             if (!layer_can_demote(cls_[i], l)) continue;
+            if (in_dwell((int32_t)i, relax)) continue;
             /* Colder wins; on a tie, take from the layer holding the most resident units. */
             if (cold[c] < 0 || h < cold_h[c] || (h == cold_h[c] && rc > cold_res[c])) {
                 cold[c] = (int32_t)i; cold_h[c] = h; cold_res[c] = rc;
@@ -515,9 +565,14 @@ int HeatEngine::step(std::vector<Swap>* out) {
     if (!out) return RAD_E_INVAL;
     out->clear();
     if (!enabled_) return RAD_OK;
+    ++step_no_;
     if (!warm()) { ++stats_.refused; return RAD_OK; }
     const int k = params_.moves_per_step;
     if (k <= 0) return RAD_OK;
+    /* The dwell guard (HeatParams::min_dwell_steps) and its fallback, settled here so every
+     * victim of this step is held to one rule; the layers' ends ignore the guard, which makes
+     * their screens loose, never wrong. */
+    const bool relax = dwell_relaxed();
 
     /* Test the best pair from the layers' ends first. If it fails the guard, every pair does,
      * and the dispatch proposes nothing after one entry per layer. The ends' counts also give the
@@ -616,6 +671,7 @@ int HeatEngine::step(std::vector<Swap>* out) {
                 const Ranked r{ hp[b + j], l >= 0 ? res_count_[(size_t)l] : 0, u };
                 if (pass[j] & 2) {
                     if (!layer_can_demote(c, l)) continue;
+                    if (in_dwell(u, relax)) continue;
                     keep_best(cold + c * k, &n_cold[c], k, r, colder);
                 } else {
                     keep_best(hot + c * k, &n_hot[c], k, r, hotter);
@@ -641,6 +697,7 @@ int HeatEngine::step(std::vector<Swap>* out) {
                 if (cls_[(size_t)u] != c) continue;
                 const int32_t l = layer_of_[(size_t)u];
                 if (!layer_can_demote(c, l)) continue;
+                if (in_dwell(u, relax)) continue;
                 const Ranked cand{ hp[pos], l >= 0 ? res_count_[(size_t)l] : 0, u };
                 if (!found || colder(cand, best)) { best = cand; found = true; }
             }
@@ -666,7 +723,8 @@ int HeatEngine::step(std::vector<Swap>* out) {
              * in this step or in-flight demotions. */
             while (mc_of[(size_t)c] < n_cold[c]) {
                 const int32_t cu = cold[c * k + mc_of[(size_t)c]].unit;
-                if (!busy_[(size_t)cu] && layer_can_demote(c, layer_of_[(size_t)cu])) break;
+                if (!busy_[(size_t)cu] && !in_dwell(cu, relax) &&
+                    layer_can_demote(c, layer_of_[(size_t)cu])) break;
                 ++mc_of[(size_t)c];
             }
             Ranked cur_cold{};
@@ -674,7 +732,8 @@ int HeatEngine::step(std::vector<Swap>* out) {
             if (mc_of[(size_t)c] < n_cold[c]) {
                 cur_cold = cold[c * k + mc_of[(size_t)c]];
                 have_cold = true;
-            } else if (n_cold[c] == k && params_.layer_floor_frac > 0.0f) {
+            } else if (n_cold[c] == k &&
+                       (params_.layer_floor_frac > 0.0f || params_.min_dwell_steps > 0)) {
                 have_cold = find_next_cold(c, &cur_cold);
             }
             if (!have_cold) { short_of_budget = true; continue; }

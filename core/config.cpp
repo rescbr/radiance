@@ -318,6 +318,23 @@ ConfigOpt opt_bin(const char* n, const char* a, const char* h, int Config::*m,
              },
              [m, w0, w1](const Config& c) { return std::string(c.*m ? w1 : w0); } };
 }
+/* A float (or double) in [lo, hi]: what the range says and nothing else, whole argument. */
+template <class T>
+ConfigOpt opt_fnum(const char* n, const char* a, const char* h, T Config::*m, double lo, double hi,
+                   const char* what) {
+    return { n, a, h,
+             [m, lo, hi, what](const char* f, const char* v, Config* c, ParseCtx*) {
+                 double d = 0;
+                 if (!parse_num(f, v, &d)) return false;
+                 if (!(d >= lo && d <= hi)) {
+                     RAD_ERR("%s takes %s in [%g, %g], not '%s'", f, what, lo, hi, v);
+                     return false;
+                 }
+                 c->*m = static_cast<T>(d);
+                 return true;
+             },
+             [m](const Config& c) { return fnum((double)(c.*m)); } };
+}
 template <class T>
 ConfigOpt opt_prob(const char* n, const char* a, const char* h, T Config::*m,
                    const char* what, ShowFn show = nullptr) {
@@ -1787,6 +1804,40 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    set stays resident while the rest streams. 0 is off",
                 &Config::expert_pin_top, "a fraction",
                 [](const Config& c) { return fmt("%.4g", c.expert_pin_top); }),
+        opt_fnum("--heat-decay", "F",
+                "a tiered model's heat engine: the share of a unit's heat a step keeps (default\n"
+                "                                    0.985, a half-life of about 46 steps). 1 never forgets",
+                &Config::heat_decay, 1e-6, 1.0, "a decay in (0, 1]"),
+        opt_fnum("--heat-hysteresis", "F",
+                "the heat engine: a promotion wants a hotter unit than the victim's by this\n"
+                "                                    factor (default 1.5). 0 leaves the gain alone",
+                &Config::heat_hysteresis, 0.0, 100.0, "a ratio"),
+        opt_fnum("--heat-min-gain", "F",
+                "the heat engine: the heat a promotion must add over the victim's (default 2.5)",
+                &Config::heat_min_gain, 0.0, 1e6, "a heat"),
+        opt_fnum("--heat-layer-floor", "F",
+                "the heat engine: no victim leaves a layer holding under this share of its slab\n"
+                "                                    class's mean residents a layer (default 0.5). 0 is off",
+                &Config::heat_layer_floor, 0.0, 1.0, "a fraction"),
+        opt_fnum("--heat-credit-step-max", "F",
+                "the heat engine: the most one step's routing credits one expert, so a verify\n"
+                "                                    batch on a cold expert earns its slot over steps, not at once\n"
+                "                                    (default 0 = off)",
+                &Config::heat_credit_step_max, 0.0, 1e6, "a heat"),
+        opt_int_z("--heat-min-dwell", "N",
+                "the heat engine: steps a promoted unit stays before it may be demoted again, so\n"
+                "                                    a promotion is not reversed by the next step (default 0 = off;\n"
+                "                                    never refuses every swap)",
+                &Config::heat_min_dwell, 0, 1000000000, "off"),
+        opt_int("--heat-moves-per-step", "N",
+                "the heat engine: the swaps it may propose a step per slab class (default 64,\n"
+                "                                    the most the plan keeps room for)",
+                &Config::heat_moves_per_step, 1, 64),
+        opt_int("--turnover-floor", "N",
+                "a tiered model's mover: the fewest slab slots per class kept free for swaps when\n"
+                "                                    the reserve follows demand (default 32). Lower: fewer empty\n"
+                "                                    slots, swaps wait for one",
+                &Config::turnover_floor, 0, 1000000),
         opt_str_enum("--draft-expert-placement", "PLACEMENT",
                 "where a draft head's (MTP/DSpark) routed experts live.\n"
                 "                                    `host` pins them in the host pool before any strategy runs, read in\n"

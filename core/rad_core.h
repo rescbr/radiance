@@ -1764,6 +1764,22 @@ struct Config {
     /* --expert-pin-top F: pin the hottest F of the routed experts (0 < F <= 1) by the profile's
      * share, keeping them resident: heat never demotes them. 0 is off. */
     float   expert_pin_top = 0.0f;
+    /* The heat engine's guards and the mover's turnover reserve (core/place/heat.h, HeatParams;
+     * mover.h, MoverConfig), each the shipped value unless a model sets it: a YAML key of the same
+     * name. The two 0s are off, and with every key at its default the engine is the one without
+     * them. --heat-moves-per-step is only lowered: the free slots a swap lands in are sized at
+     * build time (RAD_PLACE_MOVES_PER_STEP, planner.h), so the flag cannot go past it. */
+    float   heat_decay           = 0.985f;
+    float   heat_hysteresis      = 1.50f;
+    float   heat_min_gain        = 2.50f;
+    float   heat_layer_floor     = 0.50f;
+    float   heat_credit_step_max = 0.0f;
+    int32_t heat_min_dwell       = 0;
+    int32_t heat_moves_per_step  = 64;       /* RAD_PLACE_MOVES_PER_STEP, a place/ header */
+    /* --turnover-floor N: under the adaptive turnover reserve, the fewest slab slots per class
+     * kept free for swaps. 32 is RAD_PLACE_SHADOW_SLOTS (asserted where the MoverConfig is
+     * built, engine_load.cpp). */
+    int32_t turnover_floor       = 32;      /* RAD_PLACE_SHADOW_SLOTS */
     /* --draft-expert-placement auto|host. `host` pins a draft head's (MTP/DSpark) routed experts
      * in the host pool before any strategy runs, read in place like a pooled expert, so they fit
      * beside a trunk that already fills the card. `auto` (the default) leaves them to the
