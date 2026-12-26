@@ -1038,9 +1038,37 @@ private:
         void* p = nullptr;
         int64_t bytes = 0;
         void* reserve(int64_t want);
+        /* Frees now. Not move-assigned: the destructor suppresses the implicit move, so
+         * `x = PinnedBytes{}` would copy the fields and leak the old allocation. */
+        void reset();
         ~PinnedBytes();
     };
     PinnedBytes enc_readback_;
+    /* --vision-tower-placement disk. The encoder towers are nowhere between images: no VRAM, no
+     * pinned host memory. Before a pass that encodes, load_towers reads them out of the container
+     * into `tower_buf_`, one pinned allocation every rank reads zero-copy, and hands each rank the
+     * address (Mover::set_tower_address); release_towers takes it back once every stream has
+     * drained. Built by load_weights from rank 0's plan. */
+    struct DiskTower {
+        std::string          key;       /* the first weight's name: the same unit on every rank */
+        int64_t              offset = 0;/* of the unit inside the buffer */
+        int64_t              bytes = 0;  /* the unit's padded extent */
+        std::vector<rad_weight> weights;
+        std::vector<int32_t> unit;      /* per rank: the plan's unit index, -1 if it has none */
+    };
+    std::vector<DiskTower> disk_towers_;
+    int        load_towers(std::string* why);
+    void       release_towers();
+    /* Called every idle turn of the step loop, with the card gate dropped: lets the buffer go
+     * once no encode has used it for the hold. A conversation's next turn usually carries the
+     * same picture again (a linear-state model resumes no prefix shorter than its first
+     * checkpoint), so releasing at once would re-read the towers for every turn. */
+    void       tower_idle_tick();
+    /* True when a held tower buffer is past its hold and the gate must drop for the tick. */
+    bool       tower_hold_expired() const;
+    static int64_t tower_hold_ms();
+    PinnedBytes tower_buf_;
+    std::chrono::steady_clock::time_point tower_last_use_{};
     /* Embedding program (rad_declare_pooled): no sampler; a step's answer is the pooled buffer's
      * first n_seq rows. `pooled_host_` is their pinned landing area, [max_seqs, pooled_dim_] f32;
      * collect_pooled copies them behind the step and hands each row to its sink after the

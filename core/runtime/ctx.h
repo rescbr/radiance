@@ -842,6 +842,15 @@ private:
     std::vector<int64_t> snap_off_, snap_lb_;
     std::vector<std::vector<uint8_t>> snap_done_;   /* [group][model layer] snapshotted */
     ResidencyTable* residency_ = nullptr;
+
+public:
+    /* --vision-tower-placement disk: a weight that had no address at load (its unit is read for
+     * each encode) gets one for the lifetime of that encode. The residency table carries it on
+     * every rank that has a mover; this is for a rank without one, which resolves the template. */
+    void set_weight_data(rad_weight w, void* p) {
+        if ((size_t)w < w_tmpl_.size()) w_tmpl_[w].data = p;
+    }
+private:
     OpStager*       stager_ = nullptr;
     bool            staging_ = false;     /* the stager armed for the pass being issued */
     int issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n);

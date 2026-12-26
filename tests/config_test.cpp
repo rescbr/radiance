@@ -705,7 +705,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--kv-host-tokens", { "1048576" } },
         { "--host-pool-mib", { "1024" } }, { "--host-headroom-mib", { "2048" } },
         { "--embedding-placement", { "vram" } },
-        { "--vision-tower-placement", { "ram" } }, { "--ngram-placement", { "disk" } },
+        { "--vision-tower-placement", { "disk" } }, { "--ngram-placement", { "disk" } },
         { "--debug-draft-oracle", { "/o.txt", "--spec-ngram", "4" } },
         { "--prefix-cache-mib", { "256" } }, { "--prefix-cache-ttl", { "60" } },
         { "--prefix-cache-ttl-stop", { "true", "--prefix-cache-save", "/c.pcs" } },

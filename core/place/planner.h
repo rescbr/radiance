@@ -85,8 +85,10 @@ struct MoveUnit {
     bool    pinned = false;      /* a decode-hot resident --expert-pin-top kept: heat never demotes it */
     bool    host_forced = false; /* a placement flag put it in the pinned pool: the embedding's,
                                   * the encoder tower's or the draft head's experts' */
-    bool    shared_tower = false; /* replicated read-only encoder tower unit pinned once on rank 0
+    bool shared_tower = false; /* replicated read-only encoder tower unit pinned once on rank 0
                                    * and shared across all TP ranks in device-mapped host memory */
+    bool tower_disk = false;   /* --vision-tower-placement disk: the same read-only unit, with no
+                                   * home at all until an encode reads it into one pinned buffer */
 
     /* Placed before any strategy runs, so every assignment pass skips it and no VRAM total counts
      * it: the mapped tier, --embedding-placement ram and --vision-tower-placement ram. */
@@ -245,6 +247,7 @@ public:
      * both flags' weight bytes, as the tier totals count them; the pooled figures exclude it. */
     int64_t embedding_host_bytes = 0;
     int64_t tower_host_bytes = 0;
+    int64_t tower_disk_bytes = 0;   /* --vision-tower-placement disk: held nowhere until an encode */
     int64_t draft_host_bytes = 0;
     int64_t forced_host_used = 0;
     /* --expert-profile and --expert-pin-top: the units the planner pinned resident, the profiled

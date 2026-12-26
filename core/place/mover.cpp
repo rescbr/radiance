@@ -206,6 +206,10 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
             us.static_off = align_up(static_need, RAD_ALIGN_UNIT);
             static_need = us.static_off + mu.bytes;
         } else if (mu.tier == Tier::HostPinned) {
+            /* --vision-tower-placement disk: no slot on any rank. Engine::load_towers reads the
+             * unit into a pinned buffer when an encode needs it and hands every rank its address
+             * through set_tower_address. */
+            if (mu.tower_disk) continue;
             if (mu.shared_tower && cfg_.shared_towers && cfg_.rank > 0 && !mu.weights.empty()) {
                 const std::string& key = prog.weights[mu.weights[0]].name;
                 auto it = cfg_.shared_towers->find(key);
@@ -786,6 +790,19 @@ void* Mover::unit_base(int32_t unit) const {
     /* An unstaged file-tier unit has no address; a kernel cannot read from disk, so a caller
      * that gets null must stage the unit or refuse. */
     return nullptr;
+}
+
+/* --vision-tower-placement disk: the address every weight of a unit resolves to until the next
+ * call, on every rank that reads the unit (rank 0 read it into one buffer the others share).
+ * Published settled: the bytes are in pinned host memory before this is called, and the encode
+ * pass that reads them has not been issued. A null address returns the unit to "nowhere". */
+void Mover::set_tower_address(int32_t unit, const void* host, const void* dev) {
+    if (unit < 0 || (size_t)unit >= unit_.size()) return;
+    UnitState& us = unit_[(size_t)unit];
+    if (!plan_->units[(size_t)unit].tower_disk) return;
+    us.shared_host = host;
+    us.shared_dev  = dev;
+    republish(unit);
 }
 
 void Mover::republish(int32_t unit) {

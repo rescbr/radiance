@@ -663,16 +663,17 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     int64_t tower_max = 0;
     for (int64_t b : tower_bytes) tower_max = std::max(tower_max, b);
     const TablePlacement tw = cfg_.tower_placement;
+    const bool tw_off_card = tw == TablePlacement::Ram || tw == TablePlacement::Disk;
+    if (tw_off_card && tower_max == 0) {
+        if (cfg_.mm_max_patches == 0)
+            RAD_ERR("--vision-tower-placement %s: --mm-max-patches 0 asked for no media, so "
+                    "this server declares no encoder tower to place", table_placement_name(tw));
+        else
+            RAD_ERR("--vision-tower-placement %s: this model has no encoder tower (no weight "
+                    "its architecture reads once per request)", table_placement_name(tw));
+        return RAD_E_INVAL;
+    }
     if (tw == TablePlacement::Ram) {
-        if (tower_max == 0) {
-            if (cfg_.mm_max_patches == 0)
-                RAD_ERR("--vision-tower-placement ram: --mm-max-patches 0 asked for no media, so "
-                        "this server declares no encoder tower to place");
-            else
-                RAD_ERR("--vision-tower-placement ram: this model has no encoder tower (no weight "
-                        "its architecture reads once per request)");
-            return RAD_E_INVAL;
-        }
         std::string why;
         const int64_t pin = align_up(tower_max, (int64_t)MiB);
         if (!lockable_room(pin, pools_still + (int64_t)cfg_.tp * cfg_.embedding_host_mib * MiB,
@@ -683,8 +684,30 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
             return RAD_E_NOMEM;
         }
     }
+    if (tw == TablePlacement::Disk && !ranks_.empty() && tower_max > 0) {
+        /* The buffer a disk tower is read into exists only around Engine::run_encodes. A generator
+         * has no encoder pass: its text encoder, VAE and the rest of its per-request weights are
+         * read by its own conditioning and decode passes, which would find them unloaded. */
+        const Program& prog = ranks_[0]->program;
+        if (prog.is_generator() || prog.audio_gen.max_lanes > 0) {
+            RAD_ERR("--vision-tower-placement disk: this model is a generator, and its per-request "
+                    "weights (a text encoder, a VAE) are read by its own passes, which do not load "
+                    "a disk tower. Use ram or vram.");
+            return RAD_E_UNSUPPORTED;
+        }
+    }
     cfg_.tower_resolved = tw;
     cfg_.tower_host_mib = tw == TablePlacement::Ram ? align_up(tower_max, MiB) / MiB : 0;
+    cfg_.tower_disk_mib = tw == TablePlacement::Disk ? align_up(tower_max, MiB) / MiB : 0;
+    if (tw == TablePlacement::Disk) {
+        /* Advisory only: the read happens when an image arrives, and a request that finds the
+         * room missing fails by name while text serving goes on. */
+        std::string why;
+        if (!lockable_room(align_up(tower_max, (int64_t)MiB), 0, host_margin_bytes(), false, &why))
+            RAD_WARN("--vision-tower-placement disk: the encoder towers (%s) will not fit in host "
+                     "memory for an encode on this host today: %s. A picture will be refused with "
+                     "RAD_E_NOMEM until room is back.", humanb(tower_max).c_str(), why.c_str());
+    }
 
     TablePlacement ng = cfg_.ngram_placement;
     std::string ng_why;
@@ -2708,7 +2731,10 @@ int Engine::plan() {
             const TablePlacement emb_at = emb_ram ? TablePlacement::Ram : TablePlacement::Vram;
             for (size_t i = 0; i < on_card.size(); ++i) {
                 if (emb_ram) on_card[i].statics -= emb_bytes[i];
-                if (cfg_.tower_placement == TablePlacement::Ram)
+                /* A disk tower is held nowhere at load, so it is no part of the card's claim
+                 * either; the fleet's host-room check leaves its read out, as transient. */
+                if (cfg_.tower_placement == TablePlacement::Ram ||
+                    cfg_.tower_placement == TablePlacement::Disk)
                     on_card[i].statics -= tower_pin_bytes(wfs[i], emb_at);
             }
             vram_budget_need(on_card, &ask.need, &ask.want);
@@ -2813,7 +2839,7 @@ int Engine::plan() {
             for (VramFacts& f : facts) f.statics += ngram_bytes;
         if (cfg_.embedding_resolved == TablePlacement::Ram)
             for (size_t i = 0; i < facts.size(); ++i) facts[i].statics -= emb_bytes[i];
-        if (cfg_.tower_resolved == TablePlacement::Ram)
+        if (cfg_.tower_resolved == TablePlacement::Ram || cfg_.tower_resolved == TablePlacement::Disk)
             for (size_t i = 0; i < facts.size(); ++i)
                 facts[i].statics -= tower_pin_bytes(wfs[i], cfg_.embedding_resolved);
         VramBudget vb;
@@ -3182,12 +3208,15 @@ int Engine::plan() {
         if (r->index == 0) {
             decide("--placement", strategy_name(r->plan.strategy),
                    r->plan.strategy_why.empty() ? std::string("as asked") : r->plan.strategy_why);
+            /* A disk tower is in the container until an encode reads it: counted there, not as
+             * host pool, though the plan files it under HostPinned for the site it is read at. */
             const int64_t host = r->plan.totals.bytes[(int)Tier::HostPinned] +
-                                 r->plan.totals.bytes[(int)Tier::HostPageable];
+                                 r->plan.totals.bytes[(int)Tier::HostPageable] -
+                                 r->plan.tower_disk_bytes;
             decide("weights by tier",
                    fmt("VRAM %s, host pool %s, container on disk %s, mapped %s (rank 0)",
                        humanb(r->plan.totals.bytes[(int)Tier::VRAM]).c_str(), humanb(host).c_str(),
-                       humanb(r->plan.totals.bytes[(int)Tier::SSD]).c_str(),
+                       humanb(r->plan.totals.bytes[(int)Tier::SSD] + r->plan.tower_disk_bytes).c_str(),
                        humanb(r->plan.totals.bytes[(int)Tier::Mapped]).c_str()),
                    r->plan.forced_host_used > 0
                        ? fmt("the host pool holds the %s the placement flags put there (the token "
